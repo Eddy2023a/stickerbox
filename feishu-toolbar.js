@@ -1,9 +1,80 @@
+const stickerBoxToolbarStyle = `
+.local-stickerbox-shortcut {
+    appearance: none;
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 32px;
+    height: 30px;
+    border: 0;
+    border-radius: 8px;
+    padding: 0;
+    background: transparent;
+    cursor: pointer;
+}
+.local-stickerbox-shortcut:hover {
+    background: var(--fill-hover, rgba(103, 151, 255, .16));
+}
+.local-stickerbox-shortcut:focus-visible {
+    outline: 2px solid var(--primary-content-default, #3370ff);
+    outline-offset: 1px;
+}
+.local-stickerbox-face {
+    position: relative;
+    display: block;
+    box-sizing: border-box;
+    width: 25px;
+    height: 25px;
+    border: 1px solid rgba(255, 255, 255, .25);
+    border-radius: 9px;
+    background: linear-gradient(155deg, #3989ff, #3058e8);
+    box-shadow: 0 1px 3px rgba(28, 71, 172, .32), inset 0 1px 1px rgba(255, 255, 255, .2);
+    color: #fff;
+}
+.local-stickerbox-face::before {
+    content: "";
+    position: absolute;
+    top: 6px;
+    left: 5px;
+    width: 3px;
+    height: 3px;
+    border-radius: 50%;
+    background: currentColor;
+    box-shadow: 10px 0 currentColor;
+}
+.local-stickerbox-face::after {
+    content: "";
+    position: absolute;
+    top: 11px;
+    left: 6px;
+    width: 11px;
+    height: 5px;
+    border: 2px solid currentColor;
+    border-top: 0;
+    border-radius: 0 0 9px 9px;
+    box-sizing: border-box;
+}
+.local-stickerbox-shortcut:hover .local-stickerbox-face {
+    filter: brightness(1.1);
+    transform: translateY(-1px);
+}
+.local-stickerbox-shortcut:active .local-stickerbox-face {
+    transform: scale(.92);
+}
+@media (prefers-reduced-motion: no-preference) {
+    .local-stickerbox-face {
+        transition: transform 120ms ease, filter 120ms ease;
+    }
+}
+`;
+
 function StickerBoxEmojiToolbar(props) {
     const React = a(135896);
     return React.createElement(
         "span",
         {style: {display: "inline-flex", alignItems: "center"}},
         React.createElement(l.A, props),
+        React.createElement("style", null, stickerBoxToolbarStyle),
         React.createElement("button", {
             className: "local-stickerbox-shortcut",
             type: "button",
@@ -17,35 +88,7 @@ function StickerBoxEmojiToolbar(props) {
             title: "表情匣",
             "aria-label": "打开表情匣",
             onPointerDown: event => event.preventDefault(),
-            style: {
-                display: "inline-grid", placeItems: "center", flex: "none",
-                width: 30, height: 30, borderRadius: 8,
-                background: "var(--fill-tag,#e8f0ff)", border: 0, padding: 0, cursor: "pointer"
-            },
-            children: React.createElement("span", {
-                "aria-hidden": true,
-                style: {
-                    position: "relative", display: "block", boxSizing: "border-box",
-                    width: 20, height: 20, border: "1.8px solid currentColor", borderRadius: "50%",
-                    color: "var(--primary-content-default,#3370ff)"
-                },
-                children: [
-                    React.createElement("span", {
-                        key: "eyes",
-                        style: {
-                            position: "absolute", width: 2.5, height: 2.5, top: 4, left: 3.5,
-                            background: "currentColor", borderRadius: "50%", boxShadow: "6.5px 0 currentColor"
-                        }
-                    }),
-                    React.createElement("span", {
-                        key: "smile",
-                        style: {
-                            position: "absolute", width: 8, height: 4, left: 4.3, top: 8,
-                            border: "1.5px solid currentColor", borderTop: 0, borderRadius: "0 0 7px 7px"
-                        }
-                    })
-                ]
-            })
+            children: React.createElement("span", {className: "local-stickerbox-face", "aria-hidden": true})
         })
     );
 }
