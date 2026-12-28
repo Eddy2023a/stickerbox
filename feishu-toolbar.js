@@ -68,12 +68,11 @@ const stickerBoxToolbarStyle = `
 }
 `;
 
-function StickerBoxEmojiToolbar(props) {
+function StickerBoxFormatToolbar({showNativeFormat, ...props}) {
     const React = a(135896);
     return React.createElement(
         "span",
         {style: {display: "inline-flex", alignItems: "center"}},
-        React.createElement(l.A, props),
         React.createElement("style", null, stickerBoxToolbarStyle),
         React.createElement("button", {
             className: "local-stickerbox-shortcut",
@@ -89,6 +88,17 @@ function StickerBoxEmojiToolbar(props) {
             "aria-label": "打开表情匣",
             onPointerDown: event => event.preventDefault(),
             children: React.createElement("span", {className: "local-stickerbox-face", "aria-hidden": true})
-        })
+        }),
+        showNativeFormat ? React.createElement(c.t.toolbar, props) : null
     );
 }
+
+const stickerBoxFormatModule = {
+    ...c.t,
+    use: (state, props) => c.t.use(state, props) || d.use(state, props),
+    toolbar: StickerBoxFormatToolbar,
+    generateParams: context => ({
+        ...c.t.generateParams(context),
+        showNativeFormat: c.t.use(context.state, context.props)
+    })
+};

@@ -26,10 +26,10 @@ def content(entry):
 original = bytes(content(bundle))
 if b"local-stickerbox-shortcut" in original:
     raise SystemExit("The StickerBox shortcut is already present.")
-anchor = b"let d={use:(e,{chat:t})=>!t?.isAiChat?.(),toolbar:l.A,generateParams"
+anchor = b"j.k.registerSome([{type:n.Y.FORMAT,module:c.t},{type:n.Y.BURNTIME,module:D},{type:n.Y.EMOJI,module:d}"
 if original.count(anchor) != 1:
-    raise SystemExit("Cannot uniquely identify this version's chat emoji toolbar.")
-replacement = original.replace(anchor, script + b"\n" + anchor.replace(b"toolbar:l.A", b"toolbar:StickerBoxEmojiToolbar"), 1)
+    raise SystemExit("Cannot uniquely identify this version's chat toolbar.")
+replacement = original.replace(anchor, script + b"\n" + anchor.replace(b"module:c.t", b"module:stickerBoxFormatModule"), 1)
 with tempfile.TemporaryDirectory() as directory:
     check = Path(directory) / "chat.mjs"
     check.write_bytes(replacement)
