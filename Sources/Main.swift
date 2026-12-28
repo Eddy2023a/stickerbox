@@ -824,218 +824,6 @@ final class PanelController: NSViewController, NSSearchFieldDelegate, NSCollecti
     }
 }
 
-final class FeishuContextMenu: NSObject {
-    var search: ((String, NSPoint, PasteDestination?) -> Void)?
-    private let selectionQueue = DispatchQueue(label: "stickerbox.selection", qos: .userInitiated)
-    private var capturedDestination: PasteDestination?
-    private var capturedText = ""
-    private var captureReady = false
-    private var pendingSearch = false
-    private var captureGeneration = 0
-    private var startedCapture: Int?
-    private var tap: CFMachPort?
-    private var source: CFRunLoopSource?
-    private var permissionObserver: NSObjectProtocol?
-    private var tappedApplication: NSRunningApplication?
-    private var suppressUp = false
-    private var menuOpen = false
-    private var target: NSRunningApplication?
-    private var point = NSPoint.zero
-    private var click = CGPoint.zero
-    private let replayTag: Int64 = 0x53544258
-    var isRunning: Bool { tap != nil }
-    var sourceApplication: NSRunningApplication? { target }
-
-    func start() {
-        install()
-        guard permissionObserver == nil else { return }
-        permissionObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.install() }
-    }
-    func requestPermission() {
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(options)
-        install()
-    }
-    private func install() {
-        let trusted = AXIsProcessTrusted()
-        let app = NSWorkspace.shared.runningApplications.first {
-            ["com.electron.lark", "com.electron.feishu"].contains($0.bundleIdentifier ?? "") && !$0.isTerminated
-        }
-        if trusted, let app = app, tappedApplication?.processIdentifier == app.processIdentifier,
-           let tap = tap, CFMachPortIsValid(tap), CGEvent.tapIsEnabled(tap: tap) { return }
-        if let source = source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
-        if let tap = tap { CFMachPortInvalidate(tap) }
-        tap = nil; source = nil; tappedApplication = nil; suppressUp = false
-        let diagnosticPath = NSTemporaryDirectory() + "stickerbox-menu-status.txt"
-        guard trusted, let app = app else {
-            try? "accessibility=\(trusted) feishuRunning=\(app != nil) eventTap=false\n".write(toFile: diagnosticPath, atomically: true, encoding: .utf8)
-            return
-        }
-        let callback: CGEventTapCallBack = { _, type, event, context in
-            guard let context = context else { return Unmanaged.passUnretained(event) }
-            let owner = Unmanaged<FeishuContextMenu>.fromOpaque(context).takeUnretainedValue()
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                owner.suppressUp = false
-                if let tap = owner.tap { CGEvent.tapEnable(tap: tap, enable: true) }
-                return Unmanaged.passUnretained(event)
-            }
-            if event.getIntegerValueField(.eventSourceUserData) == owner.replayTag { return Unmanaged.passUnretained(event) }
-            if type == .rightMouseUp, owner.suppressUp {
-                owner.suppressUp = false
-                let ticket = owner.captureGeneration
-                DispatchQueue.main.async {
-                    guard ticket == owner.captureGeneration else { return }
-                    owner.captureSelectionAndShowMenu()
-                }
-                return nil
-            }
-            guard type == .rightMouseDown, !owner.menuOpen,
-                  let app = owner.tappedApplication else {
-                return Unmanaged.passUnretained(event)
-            }
-            let point = NSPoint(x: event.location.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - event.location.y)
-            owner.captureGeneration += 1
-            owner.suppressUp = true
-            owner.target = app; owner.click = event.location; owner.point = point
-            let ticket = owner.captureGeneration
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                guard ticket == owner.captureGeneration else { return }
-                owner.captureSelectionAndShowMenu()
-            }
-            return nil
-        }
-        let mask = CGEventMask((1 << CGEventType.rightMouseDown.rawValue) | (1 << CGEventType.rightMouseUp.rawValue))
-        tap = CGEvent.tapCreateForPid(pid: app.processIdentifier, place: .headInsertEventTap, options: .defaultTap,
-                                     eventsOfInterest: mask, callback: callback, userInfo: Unmanaged.passUnretained(self).toOpaque())
-        try? "accessibility=true feishuPID=\(app.processIdentifier) eventTap=\(tap != nil)\n".write(toFile: diagnosticPath, atomically: true, encoding: .utf8)
-        if let tap = tap {
-            tappedApplication = app
-            source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-            CGEvent.tapEnable(tap: tap, enable: true)
-        }
-    }
-    private func captureSelectionAndShowMenu() {
-        guard startedCapture != captureGeneration else { return }
-        startedCapture = captureGeneration
-        let ticket = captureGeneration, location = click, anchor = point
-        let application = target
-        capturedDestination = nil; capturedText = ""; captureReady = false; pendingSearch = false
-        // Resolve the clicked editor before replacing the native menu; never use focus as a hit-test fallback.
-        selectionQueue.async {
-            let started = CFAbsoluteTimeGetCurrent()
-            let destination = PasteDestination(application, screenPoint: location, requireClickedEditor: true)
-            let selected = destination?.editor.flatMap { PasteDestination.attribute($0, kAXSelectedTextAttribute) as? String } ?? ""
-            let captureMillis = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
-            DispatchQueue.main.async {
-                guard ticket == self.captureGeneration,
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == application?.processIdentifier else { return }
-                let diagnostic = "capture_ms=\(captureMillis) editor=\(destination?.editor != nil) selected=\(selected.count) time=\(Date().timeIntervalSince1970)"
-                try? diagnostic.write(to: Render.cache.appendingPathComponent("last-context.txt"), atomically: true, encoding: .utf8)
-                guard destination?.editor != nil else {
-                    self.replayRightClick(at: location, in: application)
-                    return
-                }
-                self.capturedDestination = destination
-                self.capturedText = selected.trimmingCharacters(in: .whitespacesAndNewlines)
-                self.captureReady = true
-                self.point = anchor
-                self.showMenu()
-                if self.pendingSearch { self.pendingSearch = false; self.searchText() }
-            }
-        }
-    }
-    private func showMenu() {
-        guard !menuOpen else { return }
-        menuOpen = true
-        let menu = NSMenu()
-        for (title, action) in [("复制", #selector(copyText)), ("剪切", #selector(cutText)), ("粘贴", #selector(pasteText))] {
-            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: ""); item.target = self
-        }
-        menu.addItem(.separator())
-        let searchItem = menu.addItem(withTitle: "表情搜索", action: #selector(searchText), keyEquivalent: "")
-        searchItem.target = self
-        menu.addItem(.separator())
-        let original = menu.addItem(withTitle: "飞书原右键菜单", action: #selector(originalMenu), keyEquivalent: "")
-        original.target = self
-        menu.popUp(positioning: nil, at: point, in: nil)
-        menuOpen = false
-    }
-    private func sendCommand(_ key: CGKeyCode, completion: (() -> Void)? = nil) {
-        guard let app = target, !app.isTerminated else { return }
-        app.activate(options: [.activateIgnoringOtherApps])
-        let delay = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier ? 0.02 : 0.12
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return }
-            for down in [true, false] {
-                let event = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down)
-                event?.flags = .maskCommand
-                event?.postToPid(app.processIdentifier)
-            }
-            completion?()
-        }
-    }
-    @objc private func copyText() { sendCommand(8) }
-    @objc private func cutText() { sendCommand(7) }
-    @objc private func pasteText() { sendCommand(9) }
-    @objc private func originalMenu() {
-        replayRightClick(at: click, in: target)
-    }
-    private func replayRightClick(at location: CGPoint, in application: NSRunningApplication?) {
-        guard let application = application else { return }
-        DispatchQueue.main.async {
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier else { return }
-            for type in [CGEventType.rightMouseDown, .rightMouseUp] {
-                let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: location, mouseButton: .right)
-                event?.setIntegerValueField(.eventSourceUserData, value: self.replayTag)
-                event?.postToPid(application.processIdentifier)
-            }
-        }
-    }
-    @objc private func searchText() {
-        guard captureReady else { pendingSearch = true; return }
-        let anchor = point
-        if !capturedText.isEmpty, capturedText.count <= 100 {
-            search?(capturedText, anchor, capturedDestination)
-            return
-        }
-        // AX is the fast path. Legacy Copy fallback snapshots only original clipboard formats,
-        // avoiding lazily generated TIFF/PNG conversions of an existing GIF.
-        let board = NSPasteboard.general
-        let saved = (board.pasteboardItems ?? []).map { item -> NSPasteboardItem in
-            let snapshot = NSPasteboardItem()
-            let hasFile = item.types.contains(.fileURL)
-            for type in item.types {
-                if hasFile && (type == .tiff || type.rawValue.hasPrefix("dyn.") || type.rawValue.hasPrefix("CorePasteboardFlavorType")) { continue }
-                if let data = item.data(forType: type) { snapshot.setData(data, forType: type) }
-            }
-            return snapshot
-        }
-        let before = board.changeCount
-        let ticket = captureGeneration
-        sendCommand(8) { self.waitForCopy(previous: before, saved: saved, anchor: anchor, attempts: 10, ticket: ticket) }
-    }
-    private func waitForCopy(previous: Int, saved: [NSPasteboardItem], anchor: NSPoint, attempts: Int, ticket: Int) {
-        let board = NSPasteboard.general
-        if board.changeCount != previous {
-            let copiedVersion = board.changeCount
-            let text = board.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if board.changeCount == copiedVersion {
-                board.clearContents()
-                if !saved.isEmpty { board.writeObjects(saved) }
-            }
-            // Empty / oversized selections open an editable search field without sending a query.
-            if ticket == captureGeneration { search?(text.count <= 100 ? text : "", anchor, capturedDestination) }
-        } else if attempts > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                self.waitForCopy(previous: previous, saved: saved, anchor: anchor, attempts: attempts - 1, ticket: ticket)
-            }
-        } else if ticket == captureGeneration { search?("", anchor, capturedDestination) }
-    }
-}
-
 struct ComposerState: Equatable {
     let text: String
     let selectedText: String
@@ -1145,9 +933,6 @@ struct PasteDestination {
         }
         return match
     }
-    static func containsComposerPoint(_ element: AXUIElement, _ point: CGPoint) -> Bool {
-        frame(of: element)?.contains(point) == true
-    }
     static func frame(of element: AXUIElement) -> CGRect? {
         guard let position = attribute(element, kAXPositionAttribute), CFGetTypeID(position) == AXValueGetTypeID(),
               let size = attribute(element, kAXSizeAttribute), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
@@ -1162,8 +947,7 @@ struct PasteDestination {
         if let expected = expected, attribute(expected, kAXFocusedAttribute) as? Bool == true { return expected }
         return nil
     }
-    init?(_ application: NSRunningApplication?, screenPoint: CGPoint? = nil, requireClickedEditor: Bool = false,
-          composer: AXUIElement? = nil) {
+    init?(_ application: NSRunningApplication?, composer: AXUIElement? = nil) {
         guard let application = application,
               ["com.electron.lark", "com.electron.feishu"].contains(application.bundleIdentifier ?? "") else { return nil }
         self.application = application
@@ -1171,61 +955,7 @@ struct PasteDestination {
         AXUIElementSetMessagingTimeout(root, 0.15)
         let focused = Self.element(root, kAXFocusedUIElementAttribute)
         var found = composer
-        if found == nil, !requireClickedEditor, let focused = focused, Self.isEditor(focused) { found = focused }
-        if found == nil, let location = screenPoint {
-            var hit: AXUIElement?
-            if AXUIElementCopyElementAtPosition(root, Float(location.x), Float(location.y), &hit) == .success {
-                for _ in 0..<14 {
-                    guard let node = hit else { break }
-                    // Chat composers are multiline text areas. Do not intercept search fields.
-                    if requireClickedEditor ? Self.isComposer(node) : Self.isEditor(node) {
-                        found = node; break
-                    }
-                    hit = Self.element(node, kAXParentAttribute)
-                }
-            }
-        }
-        // Electron may hit-test to the web document instead of the composer.
-        // Recover only a multiline editor whose actual screen bounds contain the click.
-        // Never accept a focused editor elsewhere in the window.
-        if requireClickedEditor, found == nil, let location = screenPoint {
-            if let focused = focused, Self.isComposer(focused), Self.containsComposerPoint(focused, location) {
-                found = focused
-            } else if let focusedWindow = Self.element(root, kAXFocusedWindowAttribute) {
-                let deadline = CFAbsoluteTimeGetCurrent() + 0.45
-                var pending = [focusedWindow], visited = 0
-                var candidates: [AXUIElement] = []
-                while !pending.isEmpty, visited < 400, CFAbsoluteTimeGetCurrent() < deadline {
-                    let current = pending.removeLast()
-                    visited += 1
-                    let role = Self.attribute(current, kAXRoleAttribute) as? String
-                    if Self.isComposer(current) {
-                        if Self.containsComposerPoint(current, location) { candidates.append(current) }
-                        continue
-                    }
-                    if role == kAXButtonRole || role == kAXImageRole || role == kAXStaticTextRole { continue }
-                    if let children = Self.attribute(current, kAXChildrenAttribute) as? [AXUIElement] {
-                        let capacity = max(0, 400 - visited - pending.count)
-                        pending.append(contentsOf: children.suffix(capacity))
-                    }
-                }
-                if candidates.count == 1 { found = candidates[0] }
-            }
-        }
-        if requireClickedEditor, found == nil { return nil }
-        if found == nil, screenPoint != nil, let focused = focused {
-            let deadline = CFAbsoluteTimeGetCurrent() + 0.2
-            var pending = [focused], visited = 0
-            while let current = pending.popLast(), visited < 40, CFAbsoluteTimeGetCurrent() < deadline {
-                visited += 1
-                if Self.isEditor(current) { found = current; break }
-                let role = Self.attribute(current, kAXRoleAttribute) as? String
-                if role == kAXButtonRole || role == kAXImageRole || role == kAXStaticTextRole { continue }
-                if let children = Self.attribute(current, kAXChildrenAttribute) as? [AXUIElement] {
-                    pending.append(contentsOf: children.suffix(max(0, 40 - pending.count)))
-                }
-            }
-        }
+        if found == nil, let focused = focused, Self.isComposer(focused) { found = focused }
         // Electron can expose the document as focused while its composer is a
         // descendant of the window. Resolve only an unambiguous text area in
         // that window; toolbar search fields must never become paste targets.
@@ -1305,25 +1035,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     private var previewWindow: NSWindow?
     private var selectionWindow: NSPanel?
     private var selectionController: PanelController?
-    private let feishuMenu = FeishuContextMenu()
     private var feishuShortcutServer: FeishuShortcutServer?
     private var autoSendEnabled: Bool { UserDefaults.standard.bool(forKey: "autoSendSelectedSticker") }
     func applicationDidFinishLaunching(_ notification: Notification) {
         UserDefaults.standard.register(defaults: ["autoSendSelectedSticker": true])
         NSApp.setActivationPolicy(.accessory)
-        feishuMenu.search = { [weak self] text, point, destination in
-            guard let self = self else { return }
-            self.showSelection(text, at: point, source: self.feishuMenu.sourceApplication, captured: destination)
-        }
-        feishuMenu.start()
         feishuShortcutServer = FeishuShortcutServer { [weak self] in
             guard let self = self, let feishu = NSWorkspace.shared.runningApplications.first(where: {
                 ["com.electron.lark", "com.electron.feishu"].contains($0.bundleIdentifier ?? "")
             }) else { return }
             self.openFeishuShortcut(feishu, attempts: 3)
         }
+        recordFeishuShortcutStatus()
         if CommandLine.arguments.contains("--enable-feishu") {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.feishuMenu.requestPermission() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.requestFeishuPastePermission() }
         }
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()
@@ -1437,7 +1162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             let menu = NSMenu()
             menu.addItem(withTitle: "打开表情匣", action: #selector(showMenu), keyEquivalent: "")
             menu.addItem(withTitle: "打开 QQ 调试副本", action: #selector(openQQ), keyEquivalent: "")
-            menu.addItem(withTitle: feishuMenu.isRunning ? "飞书右键菜单已启用" : "启用飞书右键菜单…", action: #selector(enableFeishuMenu), keyEquivalent: "")
+            menu.addItem(withTitle: "授权飞书自动粘贴…", action: #selector(requestFeishuPastePermission), keyEquivalent: "")
             let autoSend = menu.addItem(withTitle: "选择表情后自动发送（Enter）", action: #selector(toggleAutoSend), keyEquivalent: "")
             autoSend.state = autoSendEnabled ? .on : .off
             menu.addItem(NSMenuItem.separator())
@@ -1452,7 +1177,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         pasteGeneration += 1
         pasteStatus(autoSendEnabled ? "选择表情后自动发送（Enter）已开启" : "自动发送已关闭，点击后复制并粘贴")
     }
-    @objc private func enableFeishuMenu() { feishuMenu.requestPermission() }
+    @objc private func requestFeishuPastePermission() {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+        recordFeishuShortcutStatus()
+    }
+    private func recordFeishuShortcutStatus() {
+        let path = NSTemporaryDirectory() + "stickerbox-menu-status.txt"
+        try? "accessibility=\(AXIsProcessTrusted()) toolbar=\(feishuShortcutServer != nil) eventTap=false\n"
+            .write(toFile: path, atomically: true, encoding: .utf8)
+    }
     @objc private func showMenu() { show() }
     @objc private func previewClipboard() {
         if let controller = previewWindow?.contentViewController as? PanelController {
