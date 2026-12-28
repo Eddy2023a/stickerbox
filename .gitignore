@@ -6,3 +6,5 @@ __pycache__/
 *connection*.json
 *token*
 repair-backup/
+feishu-shortcut-key.txt
+*.asar

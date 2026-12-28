@@ -48,5 +48,16 @@
 			<dict/>
 		</dict>
 	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.timboyang.stickerbox.feishu</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>stickerbox</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

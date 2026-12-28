@@ -4,6 +4,7 @@ import ImageIO
 import UniformTypeIdentifiers
 import CryptoKit
 import ApplicationServices
+import Network
 
 struct XY: Codable { let x: Double; let y: Double }
 struct TextBox: Codable { let topLeft: XY; let bottomRight: XY }
@@ -143,6 +144,24 @@ enum Render {
         let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: pixels, kCGImageSourceShouldCacheImmediately: true, kCGImageSourceCreateThumbnailWithTransform: true]
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
+    static func animatedPreview(_ data: Data, sticker: Sticker? = nil, text: String? = nil) -> NSImage? {
+        guard data.count <= 20 * 1024 * 1024,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(source) > 1 else { return nil }
+        let animation: Data
+        if let sticker = sticker, sticker.composition != nil, let text = text {
+            guard let file = try? save(data, sticker: sticker, text: text),
+                  let rendered = try? Data(contentsOf: file) else { return nil }
+            animation = rendered
+        } else {
+            animation = data
+        }
+        guard let frames = NSBitmapImageRep(data: animation),
+              let count = frames.value(forProperty: .frameCount) as? Int, count > 1 else { return nil }
+        let image = NSImage(size: frames.size)
+        image.addRepresentation(frames)
+        return image
+    }
     static func composed(_ image: CGImage, text: String, info: Composition) -> CGImage? {
         let width = image.width, height = image.height
         guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
@@ -269,6 +288,44 @@ enum Render {
     }
 }
 
+enum RecentStickers {
+    private static let limit = 24
+    private static let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("StickerBox/RecentStickers", isDirectory: true)
+
+    private static func files() -> [URL] {
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey]
+        let entries = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys),
+                                                                    options: [.skipsHiddenFiles])) ?? []
+        return entries.compactMap { file -> (URL, Date)? in
+            guard let metadata = try? file.resourceValues(forKeys: keys), metadata.isRegularFile == true else { return nil }
+            return (file, metadata.contentModificationDate ?? .distantPast)
+        }.sorted { $0.1 > $1.1 }.map { $0.0 }
+    }
+
+    static func list() -> [Sticker] {
+        files().prefix(limit).map { file in
+            Sticker(id: file.lastPathComponent, md5: file.lastPathComponent, width: 160, height: 160,
+                    url: file.absoluteString, thumbnailUrl: file.absoluteString, composition: nil)
+        }
+    }
+
+    static func record(_ file: URL) throws {
+        let manager = FileManager.default
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let entry = directory.appendingPathComponent(file.lastPathComponent)
+        if !manager.fileExists(atPath: entry.path) {
+            // Keep an independent copy so recency does not change the render cache's timestamps.
+            try manager.copyItem(at: file, to: entry)
+        }
+        try manager.setAttributes([.modificationDate: Date()], ofItemAtPath: entry.path)
+        let clipboardFile = NSPasteboard.general.string(forType: .fileURL).flatMap { URL(string: $0) }
+        for expired in files().dropFirst(limit) where expired != clipboardFile {
+            try? manager.removeItem(at: expired)
+        }
+    }
+}
+
 final class ImageLoader {
     let cache = NSCache<NSString, NSImage>()
     private let session: URLSession
@@ -325,16 +382,33 @@ final class ImageLoader {
     }
 }
 
+final class StickerPreviewView: NSImageView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 final class CardButton: NSButton {
     private var area: NSTrackingArea?
+    private(set) var isHovered = false
+    var hoverChanged: ((Bool) -> Void)?
+    // Handle the first click even when the sticker panel is not yet active.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let area = area { removeTrackingArea(area) }
         area = NSTrackingArea(rect: bounds, options: [.activeAlways, .mouseEnteredAndExited, .inVisibleRect], owner: self, userInfo: nil)
         addTrackingArea(area!)
     }
-    override func mouseEntered(with event: NSEvent) { layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.10).cgColor }
-    override func mouseExited(with event: NSEvent) { layer?.backgroundColor = NSColor.clear.cgColor }
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.10).cgColor
+        hoverChanged?(true)
+    }
+    override func mouseExited(with event: NSEvent) { resetHover() }
+    func resetHover() {
+        isHovered = false
+        layer?.backgroundColor = NSColor.clear.cgColor
+        hoverChanged?(false)
+    }
 }
 
 final class StickerItem: NSCollectionViewItem {
@@ -352,17 +426,31 @@ final class StickerItem: NSCollectionViewItem {
         view.addSubview(button)
         NSLayoutConstraint.activate([button.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 2), button.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -2), button.topAnchor.constraint(equalTo: view.topAnchor, constant: 2), button.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -2)])
     }
-    override func prepareForReuse() { super.prepareForReuse(); key = ""; button.image = nil; action = nil }
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        button.resetHover()
+        button.hoverChanged = nil
+        key = ""; button.image = nil; action = nil
+    }
     @objc func clicked() { action?() }
 }
 
 final class PanelController: NSViewController, NSSearchFieldDelegate, NSCollectionViewDataSource {
+    static let standardSize = NSSize(width: 624, height: 560)
+    static let toolbarSize = NSSize(width: 420, height: 404)
+    var compactLayout = false
     let searchField = NSSearchField()
     private let collection = NSCollectionView()
     private let scroll = NSScrollView()
+    private let stickerPreview = StickerPreviewView()
+    private var previewTask: DispatchWorkItem?
+    private var previewDownload: URLSessionDataTask?
+    private var previewGeneration = 0
+    private weak var previewSource: CardButton?
     private let allButton = NSButton(title: "全部表情", target: nil, action: nil)
     private let composeButton = NSButton(title: "生成表情", target: nil, action: nil)
-    private let allLine = NSView(), composeLine = NSView()
+    private let recentButton = NSButton(title: "最近使用", target: nil, action: nil)
+    private let allLine = NSView(), composeLine = NSView(), recentLine = NSView()
     private let status = NSTextField(labelWithString: "点击菜单栏图标，读取剪贴板关键词")
     private let spinner = NSProgressIndicator()
     private let emptyTitle = NSTextField(labelWithString: "搜一个表情吧")
@@ -374,17 +462,24 @@ final class PanelController: NSViewController, NSSearchFieldDelegate, NSCollecti
     private var generation = 0
     private var tab = 0
     private var copying = false
+    private lazy var copySession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 8
+        configuration.timeoutIntervalForResource = 15
+        return URLSession(configuration: configuration)
+    }()
     private var requestedQuery: String?
     private lazy var bundledTemplates = Sticker.bundled()
     var didCopy: ((Int) -> Void)?
     var inputText: String { searchField.currentEditor()?.string ?? searchField.stringValue }
 
     override func loadView() {
-        view = NSView(frame: NSRect(x: 0, y: 0, width: 624, height: 560))
+        let size = compactLayout ? Self.toolbarSize : Self.standardSize
+        view = NSView(frame: NSRect(origin: .zero, size: size))
         view.wantsLayer = true
         searchField.placeholderString = "搜索表情"
-        searchField.font = .systemFont(ofSize: 16)
-        searchField.controlSize = .large
+        searchField.font = .systemFont(ofSize: compactLayout ? 14 : 16)
+        searchField.controlSize = compactLayout ? .regular : .large
         searchField.isEditable = true
         searchField.isSelectable = true
         searchField.isBezeled = true
@@ -399,16 +494,24 @@ final class PanelController: NSViewController, NSSearchFieldDelegate, NSCollecti
         reconnect.isBordered = false; reconnect.toolTip = "重新连接 QQ"
         allButton.target = self; allButton.action = #selector(showAll)
         composeButton.target = self; composeButton.action = #selector(showCompose)
-        for button in [allButton, composeButton] { button.isBordered = false; button.font = .systemFont(ofSize: 17, weight: .semibold); button.alignment = .left }
-        for line in [allLine, composeLine] { line.wantsLayer = true; line.layer?.cornerRadius = 1.5; line.layer?.backgroundColor = NSColor.controlAccentColor.cgColor }
+        recentButton.target = self; recentButton.action = #selector(showRecent)
+        for button in [allButton, composeButton, recentButton] { button.isBordered = false; button.font = .systemFont(ofSize: compactLayout ? 14 : 17, weight: .semibold); button.alignment = .left }
+        for line in [allLine, composeLine, recentLine] { line.wantsLayer = true; line.layer?.cornerRadius = 1.5; line.layer?.backgroundColor = NSColor.controlAccentColor.cgColor }
         let layout = NSCollectionViewFlowLayout()
-        layout.itemSize = NSSize(width: 84, height: 94)
-        layout.minimumInteritemSpacing = 10; layout.minimumLineSpacing = 8
-        layout.sectionInset = NSEdgeInsets(top: 8, left: 16, bottom: 14, right: 16)
+        let horizontalInset: CGFloat = compactLayout ? 12 : 16
+        let spacing: CGFloat = 10
+        let scrollbarAllowance: CGFloat = 16
+        let cellSize = floor((size.width - 2 * horizontalInset - 4 * spacing - scrollbarAllowance) / 5)
+        layout.itemSize = NSSize(width: cellSize, height: cellSize)
+        layout.minimumInteritemSpacing = spacing
+        layout.minimumLineSpacing = spacing
+        layout.sectionInset = compactLayout
+            ? NSEdgeInsets(top: 5, left: 12, bottom: 10, right: 12)
+            : NSEdgeInsets(top: 8, left: 16, bottom: 14, right: 16)
         collection.collectionViewLayout = layout
         collection.dataSource = self
         collection.backgroundColors = [.clear]
-        collection.frame = NSRect(x: 0, y: 0, width: 624, height: 420)
+        collection.frame = NSRect(x: 0, y: 0, width: size.width, height: size.height - 140)
         collection.autoresizingMask = [.width]
         collection.register(StickerItem.self, forItemWithIdentifier: NSUserInterfaceItemIdentifier("Sticker"))
         collection.isSelectable = false
@@ -416,6 +519,9 @@ final class PanelController: NSViewController, NSSearchFieldDelegate, NSCollecti
         scroll.hasVerticalScroller = true; scroll.hasHorizontalScroller = false
         scroll.drawsBackground = false
         scroll.autohidesScrollers = true
+        scroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(scrollDidMove),
+                                               name: NSView.boundsDidChangeNotification, object: scroll.contentView)
         status.font = .systemFont(ofSize: 11)
         status.textColor = .secondaryLabelColor
         status.lineBreakMode = .byTruncatingTail
@@ -423,21 +529,97 @@ final class PanelController: NSViewController, NSSearchFieldDelegate, NSCollecti
         emptyTitle.font = .systemFont(ofSize: 21, weight: .semibold); emptyTitle.textColor = .secondaryLabelColor
         emptyTitle.alignment = .center
         emptyDetail.font = .systemFont(ofSize: 12); emptyDetail.textColor = .tertiaryLabelColor; emptyDetail.alignment = .center
-        for child in [searchField, reconnect, allButton, composeButton, allLine, composeLine, scroll, status, spinner, emptyTitle, emptyDetail] { child.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(child) }
+        for child in [searchField, reconnect, allButton, composeButton, recentButton, allLine, composeLine, recentLine, scroll, status, spinner, emptyTitle, emptyDetail] { child.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(child) }
         NSLayoutConstraint.activate([
-            searchField.topAnchor.constraint(equalTo: view.topAnchor, constant: 17), searchField.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20), searchField.trailingAnchor.constraint(equalTo: reconnect.leadingAnchor, constant: -10), searchField.heightAnchor.constraint(equalToConstant: 38),
+            searchField.topAnchor.constraint(equalTo: view.topAnchor, constant: compactLayout ? 12 : 17), searchField.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20), searchField.trailingAnchor.constraint(equalTo: reconnect.leadingAnchor, constant: -10), searchField.heightAnchor.constraint(equalToConstant: compactLayout ? 31 : 38),
             reconnect.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -18), reconnect.centerYAnchor.constraint(equalTo: searchField.centerYAnchor), reconnect.widthAnchor.constraint(equalToConstant: 25), reconnect.heightAnchor.constraint(equalToConstant: 28),
-            allButton.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 22), allButton.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 15), allButton.heightAnchor.constraint(equalToConstant: 30), allButton.widthAnchor.constraint(equalToConstant: 86),
+            allButton.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 22), allButton.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: compactLayout ? 7 : 15), allButton.heightAnchor.constraint(equalToConstant: 30), allButton.widthAnchor.constraint(equalToConstant: 86),
             composeButton.leadingAnchor.constraint(equalTo: allButton.trailingAnchor, constant: 28), composeButton.topAnchor.constraint(equalTo: allButton.topAnchor), composeButton.heightAnchor.constraint(equalTo: allButton.heightAnchor), composeButton.widthAnchor.constraint(equalToConstant: 100),
+            recentButton.leadingAnchor.constraint(equalTo: composeButton.trailingAnchor, constant: 18), recentButton.topAnchor.constraint(equalTo: allButton.topAnchor), recentButton.heightAnchor.constraint(equalTo: allButton.heightAnchor), recentButton.widthAnchor.constraint(equalToConstant: 88),
+            recentLine.leadingAnchor.constraint(equalTo: recentButton.leadingAnchor), recentLine.topAnchor.constraint(equalTo: allLine.topAnchor), recentLine.heightAnchor.constraint(equalTo: allLine.heightAnchor), recentLine.widthAnchor.constraint(equalToConstant: 70),
             allLine.leadingAnchor.constraint(equalTo: allButton.leadingAnchor), allLine.topAnchor.constraint(equalTo: allButton.bottomAnchor, constant: 2), allLine.heightAnchor.constraint(equalToConstant: 3), allLine.widthAnchor.constraint(equalToConstant: 70),
             composeLine.leadingAnchor.constraint(equalTo: composeButton.leadingAnchor), composeLine.topAnchor.constraint(equalTo: allLine.topAnchor), composeLine.heightAnchor.constraint(equalTo: allLine.heightAnchor), composeLine.widthAnchor.constraint(equalToConstant: 70),
-            scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor), scroll.topAnchor.constraint(equalTo: allLine.bottomAnchor, constant: 12), scroll.bottomAnchor.constraint(equalTo: status.topAnchor, constant: -8),
+            scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor), scroll.topAnchor.constraint(equalTo: allLine.bottomAnchor, constant: compactLayout ? 6 : 12), scroll.bottomAnchor.constraint(equalTo: status.topAnchor, constant: -8),
             status.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 22), status.trailingAnchor.constraint(equalTo: spinner.leadingAnchor, constant: -10), status.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -13), status.heightAnchor.constraint(equalToConstant: 17),
             spinner.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -22), spinner.centerYAnchor.constraint(equalTo: status.centerYAnchor), spinner.widthAnchor.constraint(equalToConstant: 16), spinner.heightAnchor.constraint(equalToConstant: 16),
             emptyTitle.centerXAnchor.constraint(equalTo: view.centerXAnchor), emptyTitle.centerYAnchor.constraint(equalTo: scroll.centerYAnchor, constant: -16),
             emptyDetail.centerXAnchor.constraint(equalTo: view.centerXAnchor), emptyDetail.topAnchor.constraint(equalTo: emptyTitle.bottomAnchor, constant: 9)
         ])
+        stickerPreview.wantsLayer = true
+        stickerPreview.layer?.cornerRadius = 10
+        stickerPreview.layer?.borderWidth = 1
+        stickerPreview.layer?.shadowOpacity = 0.32
+        stickerPreview.layer?.shadowRadius = 9
+        stickerPreview.layer?.shadowOffset = CGSize(width: 0, height: -3)
+        stickerPreview.imageScaling = .scaleProportionallyUpOrDown
+        stickerPreview.isHidden = true
+        stickerPreview.setAccessibilityLabel("表情放大预览")
+        view.addSubview(stickerPreview)
         updateTab()
+    }
+    @objc private func scrollDidMove() { hideStickerPreview() }
+    private func hideStickerPreview(from button: CardButton? = nil) {
+        if let button = button, previewSource !== button { return }
+        previewTask?.cancel()
+        previewTask = nil
+        previewDownload?.cancel()
+        previewDownload = nil
+        previewGeneration += 1
+        previewSource = nil
+        stickerPreview.animates = false
+        stickerPreview.isHidden = true
+        stickerPreview.image = nil
+    }
+    private func previewSticker(_ image: NSImage, sticker: Sticker, text: String?, from button: CardButton) {
+        hideStickerPreview()
+        previewSource = button
+        let ticket = previewGeneration
+        let task = DispatchWorkItem { [weak self, weak button] in
+            guard let self = self, let button = button, button.isHovered,
+                  self.previewGeneration == ticket, self.previewSource === button,
+                  button.window === self.view.window else { return }
+            let source = button.convert(button.bounds, to: self.view)
+            let bounds = self.view.bounds.insetBy(dx: 10, dy: 10)
+            let side: CGFloat = self.compactLayout ? 144 : 176
+            let right = source.maxX + 8
+            let left = source.minX - side - 8
+            let x = right + side <= bounds.maxX ? right : max(bounds.minX, left)
+            let y = min(max(source.midY - side / 2, bounds.minY), bounds.maxY - side)
+            self.stickerPreview.frame = NSRect(x: x, y: y, width: side, height: side)
+            self.view.effectiveAppearance.performAsCurrentDrawingAppearance {
+                self.stickerPreview.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+                self.stickerPreview.layer?.borderColor = NSColor.separatorColor.cgColor
+            }
+            self.stickerPreview.image = image
+            self.stickerPreview.isHidden = false
+            self.loadAnimatedStickerPreview(sticker, text: text, ticket: ticket)
+        }
+        previewTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: task)
+    }
+    private func loadAnimatedStickerPreview(_ sticker: Sticker, text: String?, ticket: Int) {
+        guard let url = URL(string: sticker.url) else { return }
+        let complete: (Data?) -> Void = { [weak self] data in
+            guard let data = data, let animation = Render.animatedPreview(data, sticker: sticker, text: text) else { return }
+            DispatchQueue.main.async {
+                guard let self = self, self.previewGeneration == ticket,
+                      self.previewSource?.isHovered == true, !self.stickerPreview.isHidden else { return }
+                self.stickerPreview.image = animation
+                self.stickerPreview.animates = true
+            }
+        }
+        if url.isFileURL {
+            DispatchQueue.global(qos: .userInitiated).async {
+                complete(try? Data(contentsOf: url, options: .mappedIfSafe))
+            }
+        } else if ["http", "https"].contains(url.scheme ?? "") {
+            let task = copySession.dataTask(with: url) { data, response, error in
+                guard error == nil, (response as? HTTPURLResponse)?.statusCode == 200 else { return }
+                complete(data)
+            }
+            previewDownload = task
+            task.resume()
+        }
     }
     func open() {
         _ = view
@@ -446,8 +628,10 @@ final class PanelController: NSViewController, NSSearchFieldDelegate, NSCollecti
         }
         if result != nil { updateItems() }
         else if !searchField.stringValue.isEmpty { performSearch() }
+        else if !RecentStickers.list().isEmpty { showRecent() }
     }
     func closed() {
+        hideStickerPreview()
         generation += 1; debounce?.cancel(); debounce = nil; client.cancel(); images.clear(); result = nil
         requestedQuery = nil
         for item in collection.visibleItems() { (item as? StickerItem)?.button.image = nil }
@@ -455,7 +639,15 @@ final class PanelController: NSViewController, NSSearchFieldDelegate, NSCollecti
         spinner.stopAnimation(nil)
     }
     func focusSearch() { view.window?.makeFirstResponder(searchField) }
-    func loadQuery(_ query: String) { _ = view; searchField.stringValue = query; performSearch() }
+    func loadQuery(_ query: String) {
+        _ = view
+        searchField.stringValue = query
+        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !RecentStickers.list().isEmpty {
+            showRecent()
+        } else {
+            performSearch()
+        }
+    }
     func controlTextDidChange(_ obj: Notification) {
         debounce?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.performSearch() }
@@ -473,13 +665,24 @@ final class PanelController: NSViewController, NSSearchFieldDelegate, NSCollecti
         else { performSearch() }
     }
     @objc private func showCompose() { tab = 1; requestedQuery = nil; generation += 1; debounce?.cancel(); client.cancel(); spinner.stopAnimation(nil); updateTab(); updateItems() }
+    @objc private func showRecent() {
+        tab = 2
+        requestedQuery = nil; generation += 1; debounce?.cancel(); client.cancel(); spinner.stopAnimation(nil)
+        updateTab(); updateItems()
+    }
     private func updateTab() {
         allButton.contentTintColor = tab == 0 ? .labelColor : .secondaryLabelColor
         composeButton.contentTintColor = tab == 1 ? .labelColor : .secondaryLabelColor
-        allLine.isHidden = tab != 0; composeLine.isHidden = tab != 1
+        recentButton.contentTintColor = tab == 2 ? .labelColor : .secondaryLabelColor
+        allLine.isHidden = tab != 0; composeLine.isHidden = tab != 1; recentLine.isHidden = tab != 2
     }
     private func performSearch(retryConnection: Bool = true) {
+        hideStickerPreview()
         let query = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if tab == 2 {
+            guard !query.isEmpty else { updateItems(); return }
+            tab = 0; updateTab()
+        }
         if requestedQuery == query && tab == 0 { return }
         requestedQuery = nil
         generation += 1; let ticket = generation
@@ -516,9 +719,11 @@ final class PanelController: NSViewController, NSSearchFieldDelegate, NSCollecti
         }
     }
     private func updateItems() {
+        hideStickerPreview()
         images.clear()
         let query = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         if tab == 0 { items = result?.items ?? [] }
+        else if tab == 2 { items = RecentStickers.list() }
         else {
             let remote = result?.query == query ? (result?.templates ?? []) : []
             let identifiers = Set(remote.map { $0.md5 })
@@ -527,6 +732,12 @@ final class PanelController: NSViewController, NSSearchFieldDelegate, NSCollecti
         collection.reloadData()
         scroll.contentView.scroll(to: .zero)
         emptyTitle.isHidden = !items.isEmpty; emptyDetail.isHidden = !items.isEmpty
+        if tab == 2 {
+            emptyTitle.stringValue = "还没有最近表情"
+            emptyDetail.stringValue = "复制过的表情会显示在这里"
+            status.stringValue = items.isEmpty ? "最多保留 24 个表情" : "\(items.count) 个最近表情 · 点击复制"
+            return
+        }
         if items.isEmpty {
             emptyTitle.stringValue = tab == 0 ? "没有找到表情" : "这句话暂时没有合成模板"
             emptyDetail.stringValue = tab == 0 ? "换个关键词试试" : "试试更短的文字，比如“开心”或“娃哈哈”"
@@ -542,17 +753,37 @@ final class PanelController: NSViewController, NSSearchFieldDelegate, NSCollecti
         let key = sticker.md5 + "|" + (text ?? "")
         cell.key = key
         cell.button.image = NSImage(systemSymbolName: "photo", accessibilityDescription: nil)
-        cell.button.setAccessibilityLabel((tab == 0 ? "表情 " : "合成模板 ") + String(indexPath.item + 1))
-        cell.button.toolTip = tab == 0 ? "点击复制标准尺寸表情（保留动图）" : "点击合成并复制"
-        cell.action = { [weak self] in self?.copy(sticker, text: text) }
-        images.load(sticker, text: text) { [weak cell] image in
-            guard let cell = cell, cell.key == key else { return }
-            if let image = image { cell.button.image = image }
+        let isRecent = tab == 2
+        cell.button.setAccessibilityLabel((tab == 1 ? "合成模板 " : "表情 ") + String(indexPath.item + 1))
+        cell.action = { [weak self] in
+            self?.hideStickerPreview()
+            self?.copy(sticker, text: text, isRecent: isRecent)
+        }
+        cell.button.hoverChanged = { [weak self, weak cell] hovering in
+            guard !hovering, let button = cell?.button else { return }
+            self?.hideStickerPreview(from: button)
+        }
+        images.load(sticker, text: text) { [weak self, weak cell] image in
+            guard let cell = cell, cell.key == key, let image = image else { return }
+            cell.button.image = image
+            cell.button.hoverChanged = { [weak self, weak cell] hovering in
+                guard let button = cell?.button else { return }
+                if hovering { self?.previewSticker(image, sticker: sticker, text: text, from: button) }
+                else { self?.hideStickerPreview(from: button) }
+            }
+            if cell.button.isHovered { self?.previewSticker(image, sticker: sticker, text: text, from: cell.button) }
         }
         return cell
     }
-    private func copy(_ sticker: Sticker, text: String?) {
-        guard !copying, let url = URL(string: sticker.url) else { return }
+    private func copy(_ sticker: Sticker, text: String?, isRecent: Bool) {
+        guard !copying else {
+            status.stringValue = "正在复制上一张表情…"
+            return
+        }
+        guard let url = URL(string: sticker.url), url.isFileURL || ["http", "https"].contains(url.scheme ?? "") else {
+            status.stringValue = "表情地址无效，请重新搜索。"
+            return
+        }
         if let text = text, text.isEmpty { status.stringValue = "先输入想放在表情上的文字"; return }
         let afterCopy = didCopy
         copying = true; spinner.startAnimation(nil); status.stringValue = text == nil ? "正在缩小并复制表情…" : "正在合成并复制…"
@@ -561,18 +792,22 @@ final class PanelController: NSViewController, NSSearchFieldDelegate, NSCollecti
             do {
                 if let error = error { throw error }
                 guard let data = data, data.count < 20 * 1024 * 1024 else { throw AppError.message("图片暂时无法下载，请重新搜索。") }
-                outcome = .success(try Render.save(data, sticker: sticker, text: text))
+                outcome = .success(isRecent ? url : try Render.save(data, sticker: sticker, text: text))
             } catch { outcome = .failure(error) }
             DispatchQueue.main.async {
                 self.copying = false; self.spinner.stopAnimation(nil)
                 do {
                     let file = try outcome.get()
                     let animated = try Render.copy(file)
+                    try? RecentStickers.record(file)
                     self.status.stringValue = animated ? "已复制动图，可直接粘贴" : "已复制图片，可直接粘贴"
                     DispatchQueue.global(qos: .utility).async { Render.trimDiskCache() }
                     let clipboardVersion = NSPasteboard.general.changeCount
                     afterCopy?(clipboardVersion)
-                } catch { self.status.stringValue = error.localizedDescription }
+                } catch {
+                    self.status.stringValue = "复制失败：" + error.localizedDescription
+                    try? self.status.stringValue.write(to: Render.cache.appendingPathComponent("last-action.txt"), atomically: true, encoding: .utf8)
+                }
             }
         }
         if url.isFileURL {
@@ -580,7 +815,7 @@ final class PanelController: NSViewController, NSSearchFieldDelegate, NSCollecti
                 do { finish(try Data(contentsOf: url), nil) } catch { finish(nil, error) }
             }
         } else {
-            URLSession.shared.dataTask(with: url) { data, response, error in
+            copySession.dataTask(with: url) { data, response, error in
                 if let error = error { finish(nil, error) }
                 else if (response as? HTTPURLResponse)?.statusCode == 200 { finish(data, nil) }
                 else { finish(nil, AppError.message("图片暂时无法下载，请重新搜索。")) }
@@ -597,9 +832,11 @@ final class FeishuContextMenu: NSObject {
     private var captureReady = false
     private var pendingSearch = false
     private var captureGeneration = 0
+    private var startedCapture: Int?
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var permissionObserver: NSObjectProtocol?
+    private var tappedApplication: NSRunningApplication?
     private var suppressUp = false
     private var menuOpen = false
     private var target: NSRunningApplication?
@@ -611,7 +848,7 @@ final class FeishuContextMenu: NSObject {
 
     func start() {
         install()
-        guard tap == nil else { return }
+        guard permissionObserver == nil else { return }
         permissionObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.install() }
@@ -622,10 +859,20 @@ final class FeishuContextMenu: NSObject {
         install()
     }
     private func install() {
-        guard tap == nil else { return }
         let trusted = AXIsProcessTrusted()
-        try? "accessibility=\(trusted)\n".write(toFile: NSTemporaryDirectory() + "stickerbox-menu-status.txt", atomically: true, encoding: .utf8)
-        guard trusted else { return }
+        let app = NSWorkspace.shared.runningApplications.first {
+            ["com.electron.lark", "com.electron.feishu"].contains($0.bundleIdentifier ?? "") && !$0.isTerminated
+        }
+        if trusted, let app = app, tappedApplication?.processIdentifier == app.processIdentifier,
+           let tap = tap, CFMachPortIsValid(tap), CGEvent.tapIsEnabled(tap: tap) { return }
+        if let source = source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+        if let tap = tap { CFMachPortInvalidate(tap) }
+        tap = nil; source = nil; tappedApplication = nil; suppressUp = false
+        let diagnosticPath = NSTemporaryDirectory() + "stickerbox-menu-status.txt"
+        guard trusted, let app = app else {
+            try? "accessibility=\(trusted) feishuRunning=\(app != nil) eventTap=false\n".write(toFile: diagnosticPath, atomically: true, encoding: .utf8)
+            return
+        }
         let callback: CGEventTapCallBack = { _, type, event, context in
             guard let context = context else { return Unmanaged.passUnretained(event) }
             let owner = Unmanaged<FeishuContextMenu>.fromOpaque(context).takeUnretainedValue()
@@ -635,53 +882,70 @@ final class FeishuContextMenu: NSObject {
                 return Unmanaged.passUnretained(event)
             }
             if event.getIntegerValueField(.eventSourceUserData) == owner.replayTag { return Unmanaged.passUnretained(event) }
-            if type == .rightMouseUp, owner.suppressUp { owner.suppressUp = false; return nil }
+            if type == .rightMouseUp, owner.suppressUp {
+                owner.suppressUp = false
+                let ticket = owner.captureGeneration
+                DispatchQueue.main.async {
+                    guard ticket == owner.captureGeneration else { return }
+                    owner.captureSelectionAndShowMenu()
+                }
+                return nil
+            }
             guard type == .rightMouseDown, !owner.menuOpen,
-                  let app = NSWorkspace.shared.frontmostApplication,
-                  ["com.electron.lark", "com.electron.feishu"].contains(app.bundleIdentifier ?? "") else {
+                  let app = owner.tappedApplication else {
                 return Unmanaged.passUnretained(event)
             }
+            let point = NSPoint(x: event.location.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - event.location.y)
+            owner.captureGeneration += 1
             owner.suppressUp = true
-            owner.target = app; owner.click = event.location
-            owner.point = NSPoint(x: event.location.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - event.location.y)
-            DispatchQueue.main.async { owner.captureSelectionAndShowMenu() }
+            owner.target = app; owner.click = event.location; owner.point = point
+            let ticket = owner.captureGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                guard ticket == owner.captureGeneration else { return }
+                owner.captureSelectionAndShowMenu()
+            }
             return nil
         }
         let mask = CGEventMask((1 << CGEventType.rightMouseDown.rawValue) | (1 << CGEventType.rightMouseUp.rawValue))
-        tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-                               eventsOfInterest: mask, callback: callback, userInfo: Unmanaged.passUnretained(self).toOpaque())
-        try? "accessibility=true eventTap=\(tap != nil)\n".write(toFile: NSTemporaryDirectory() + "stickerbox-menu-status.txt", atomically: true, encoding: .utf8)
+        tap = CGEvent.tapCreateForPid(pid: app.processIdentifier, place: .headInsertEventTap, options: .defaultTap,
+                                     eventsOfInterest: mask, callback: callback, userInfo: Unmanaged.passUnretained(self).toOpaque())
+        try? "accessibility=true feishuPID=\(app.processIdentifier) eventTap=\(tap != nil)\n".write(toFile: diagnosticPath, atomically: true, encoding: .utf8)
         if let tap = tap {
-            if let observer = permissionObserver {
-                NSWorkspace.shared.notificationCenter.removeObserver(observer); permissionObserver = nil
-            }
+            tappedApplication = app
             source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
             CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
             CGEvent.tapEnable(tap: tap, enable: true)
         }
     }
     private func captureSelectionAndShowMenu() {
-        captureGeneration += 1
-        let ticket = captureGeneration, location = click
+        guard startedCapture != captureGeneration else { return }
+        startedCapture = captureGeneration
+        let ticket = captureGeneration, location = click, anchor = point
         let application = target
         capturedDestination = nil; capturedText = ""; captureReady = false; pendingSearch = false
-        // Capture the actual clicked editor while the menu is open; never scan the whole chat tree.
+        // Resolve the clicked editor before replacing the native menu; never use focus as a hit-test fallback.
         selectionQueue.async {
             let started = CFAbsoluteTimeGetCurrent()
-            let destination = PasteDestination(application, screenPoint: location)
+            let destination = PasteDestination(application, screenPoint: location, requireClickedEditor: true)
             let selected = destination?.editor.flatMap { PasteDestination.attribute($0, kAXSelectedTextAttribute) as? String } ?? ""
             let captureMillis = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
             DispatchQueue.main.async {
-                guard ticket == self.captureGeneration else { return }
+                guard ticket == self.captureGeneration,
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == application?.processIdentifier else { return }
+                let diagnostic = "capture_ms=\(captureMillis) editor=\(destination?.editor != nil) selected=\(selected.count) time=\(Date().timeIntervalSince1970)"
+                try? diagnostic.write(to: Render.cache.appendingPathComponent("last-context.txt"), atomically: true, encoding: .utf8)
+                guard destination?.editor != nil else {
+                    self.replayRightClick(at: location, in: application)
+                    return
+                }
                 self.capturedDestination = destination
                 self.capturedText = selected.trimmingCharacters(in: .whitespacesAndNewlines)
                 self.captureReady = true
-                let diagnostic = "capture_ms=\(captureMillis) editor=\(destination?.editor != nil) selected=\(selected.count)"
-                try? diagnostic.write(to: Render.cache.appendingPathComponent("last-context.txt"), atomically: true, encoding: .utf8)
+                self.point = anchor
+                self.showMenu()
                 if self.pendingSearch { self.pendingSearch = false; self.searchText() }
             }
         }
-        showMenu()
     }
     private func showMenu() {
         guard !menuOpen else { return }
@@ -717,12 +981,16 @@ final class FeishuContextMenu: NSObject {
     @objc private func cutText() { sendCommand(7) }
     @objc private func pasteText() { sendCommand(9) }
     @objc private func originalMenu() {
-        let location = click
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+        replayRightClick(at: click, in: target)
+    }
+    private func replayRightClick(at location: CGPoint, in application: NSRunningApplication?) {
+        guard let application = application else { return }
+        DispatchQueue.main.async {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier else { return }
             for type in [CGEventType.rightMouseDown, .rightMouseUp] {
                 let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: location, mouseButton: .right)
                 event?.setIntegerValueField(.eventSourceUserData, value: self.replayTag)
-                event?.post(tap: .cghidEventTap)
+                event?.postToPid(application.processIdentifier)
             }
         }
     }
@@ -740,15 +1008,16 @@ final class FeishuContextMenu: NSObject {
             let snapshot = NSPasteboardItem()
             let hasFile = item.types.contains(.fileURL)
             for type in item.types {
-                if hasFile && (type == .tiff || type == .png || type.rawValue.hasPrefix("dyn.") || type.rawValue.hasPrefix("CorePasteboardFlavorType")) { continue }
+                if hasFile && (type == .tiff || type.rawValue.hasPrefix("dyn.") || type.rawValue.hasPrefix("CorePasteboardFlavorType")) { continue }
                 if let data = item.data(forType: type) { snapshot.setData(data, forType: type) }
             }
             return snapshot
         }
         let before = board.changeCount
-        sendCommand(8) { self.waitForCopy(previous: before, saved: saved, anchor: anchor, attempts: 10) }
+        let ticket = captureGeneration
+        sendCommand(8) { self.waitForCopy(previous: before, saved: saved, anchor: anchor, attempts: 10, ticket: ticket) }
     }
-    private func waitForCopy(previous: Int, saved: [NSPasteboardItem], anchor: NSPoint, attempts: Int) {
+    private func waitForCopy(previous: Int, saved: [NSPasteboardItem], anchor: NSPoint, attempts: Int, ticket: Int) {
         let board = NSPasteboard.general
         if board.changeCount != previous {
             let copiedVersion = board.changeCount
@@ -758,12 +1027,12 @@ final class FeishuContextMenu: NSObject {
                 if !saved.isEmpty { board.writeObjects(saved) }
             }
             // Empty / oversized selections open an editable search field without sending a query.
-            search?(text.count <= 100 ? text : "", anchor, capturedDestination)
+            if ticket == captureGeneration { search?(text.count <= 100 ? text : "", anchor, capturedDestination) }
         } else if attempts > 0 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                self.waitForCopy(previous: previous, saved: saved, anchor: anchor, attempts: attempts - 1)
+                self.waitForCopy(previous: previous, saved: saved, anchor: anchor, attempts: attempts - 1, ticket: ticket)
             }
-        } else { search?("", anchor, capturedDestination) }
+        } else if ticket == captureGeneration { search?("", anchor, capturedDestination) }
     }
 }
 
@@ -847,30 +1116,103 @@ struct PasteDestination {
         let role = attribute(element, kAXRoleAttribute) as? String
         return role == kAXTextAreaRole || role == kAXTextFieldRole || (attribute(element, "AXEditable") as? Bool == true)
     }
+    static func isComposer(_ element: AXUIElement) -> Bool {
+        let role = attribute(element, kAXRoleAttribute) as? String
+        return role == kAXTextAreaRole || (role == kAXTextFieldRole && attribute(element, "AXMultiline") as? Bool == true)
+    }
+    static func chatComposer(in window: AXUIElement, windowFrame: CGRect) -> AXUIElement? {
+        let deadline = CFAbsoluteTimeGetCurrent() + 0.20
+        var pending = [window]
+        var visited = 0
+        var match: AXUIElement?
+        while let node = pending.popLast(), visited < 350, CFAbsoluteTimeGetCurrent() < deadline {
+            visited += 1
+            let role = attribute(node, kAXRoleAttribute) as? String
+            if role == kAXTextAreaRole || role == kAXTextFieldRole {
+                guard isComposer(node), let frame = frame(of: node), frame.width >= 180,
+                      frame.maxY >= windowFrame.maxY - 210, windowFrame.intersects(frame) else { continue }
+                let label = [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute]
+                    .compactMap { attribute(node, $0) as? String }.joined(separator: " ")
+                if label.contains("发送给") || label.contains("Send to") { return node }
+                if match != nil { return nil }
+                match = node
+                continue
+            }
+            if role == kAXButtonRole || role == kAXImageRole || role == kAXStaticTextRole { continue }
+            if let children = attribute(node, kAXChildrenAttribute) as? [AXUIElement] {
+                pending.append(contentsOf: children.suffix(max(0, 350 - pending.count)))
+            }
+        }
+        return match
+    }
+    static func containsComposerPoint(_ element: AXUIElement, _ point: CGPoint) -> Bool {
+        frame(of: element)?.contains(point) == true
+    }
+    static func frame(of element: AXUIElement) -> CGRect? {
+        guard let position = attribute(element, kAXPositionAttribute), CFGetTypeID(position) == AXValueGetTypeID(),
+              let size = attribute(element, kAXSizeAttribute), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+        var origin = CGPoint.zero, dimensions = CGSize.zero
+        guard AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+              AXValueGetValue(size as! AXValue, .cgSize, &dimensions),
+              dimensions.width > 0, dimensions.height > 0 else { return nil }
+        return CGRect(origin: origin, size: dimensions)
+    }
     static func focusedEditor(_ root: AXUIElement, expected: AXUIElement?) -> AXUIElement? {
         if let focused = element(root, kAXFocusedUIElementAttribute), isEditor(focused) { return focused }
         if let expected = expected, attribute(expected, kAXFocusedAttribute) as? Bool == true { return expected }
         return nil
     }
-    init?(_ application: NSRunningApplication?, screenPoint: CGPoint? = nil) {
+    init?(_ application: NSRunningApplication?, screenPoint: CGPoint? = nil, requireClickedEditor: Bool = false,
+          composer: AXUIElement? = nil) {
         guard let application = application,
               ["com.electron.lark", "com.electron.feishu"].contains(application.bundleIdentifier ?? "") else { return nil }
         self.application = application
         let root = AXUIElementCreateApplication(application.processIdentifier)
-        AXUIElementSetMessagingTimeout(root, 0.05)
+        AXUIElementSetMessagingTimeout(root, 0.15)
         let focused = Self.element(root, kAXFocusedUIElementAttribute)
-        var found: AXUIElement?
-        if let focused = focused, Self.isEditor(focused) { found = focused }
+        var found = composer
+        if found == nil, !requireClickedEditor, let focused = focused, Self.isEditor(focused) { found = focused }
         if found == nil, let location = screenPoint {
             var hit: AXUIElement?
             if AXUIElementCopyElementAtPosition(root, Float(location.x), Float(location.y), &hit) == .success {
-                for _ in 0..<7 {
+                for _ in 0..<14 {
                     guard let node = hit else { break }
-                    if Self.isEditor(node) { found = node; break }
+                    // Chat composers are multiline text areas. Do not intercept search fields.
+                    if requireClickedEditor ? Self.isComposer(node) : Self.isEditor(node) {
+                        found = node; break
+                    }
                     hit = Self.element(node, kAXParentAttribute)
                 }
             }
         }
+        // Electron may hit-test to the web document instead of the composer.
+        // Recover only a multiline editor whose actual screen bounds contain the click.
+        // Never accept a focused editor elsewhere in the window.
+        if requireClickedEditor, found == nil, let location = screenPoint {
+            if let focused = focused, Self.isComposer(focused), Self.containsComposerPoint(focused, location) {
+                found = focused
+            } else if let focusedWindow = Self.element(root, kAXFocusedWindowAttribute) {
+                let deadline = CFAbsoluteTimeGetCurrent() + 0.45
+                var pending = [focusedWindow], visited = 0
+                var candidates: [AXUIElement] = []
+                while !pending.isEmpty, visited < 400, CFAbsoluteTimeGetCurrent() < deadline {
+                    let current = pending.removeLast()
+                    visited += 1
+                    let role = Self.attribute(current, kAXRoleAttribute) as? String
+                    if Self.isComposer(current) {
+                        if Self.containsComposerPoint(current, location) { candidates.append(current) }
+                        continue
+                    }
+                    if role == kAXButtonRole || role == kAXImageRole || role == kAXStaticTextRole { continue }
+                    if let children = Self.attribute(current, kAXChildrenAttribute) as? [AXUIElement] {
+                        let capacity = max(0, 400 - visited - pending.count)
+                        pending.append(contentsOf: children.suffix(capacity))
+                    }
+                }
+                if candidates.count == 1 { found = candidates[0] }
+            }
+        }
+        if requireClickedEditor, found == nil { return nil }
         if found == nil, screenPoint != nil, let focused = focused {
             let deadline = CFAbsoluteTimeGetCurrent() + 0.2
             var pending = [focused], visited = 0
@@ -883,6 +1225,29 @@ struct PasteDestination {
                     pending.append(contentsOf: children.suffix(max(0, 40 - pending.count)))
                 }
             }
+        }
+        // Electron can expose the document as focused while its composer is a
+        // descendant of the window. Resolve only an unambiguous text area in
+        // that window; toolbar search fields must never become paste targets.
+        if found == nil, let focusedWindow = Self.element(root, kAXFocusedWindowAttribute) {
+            let deadline = CFAbsoluteTimeGetCurrent() + 0.6
+            var pending = [focusedWindow], visited = 0
+            var candidates: [AXUIElement] = []
+            while !pending.isEmpty, visited < 300, CFAbsoluteTimeGetCurrent() < deadline {
+                let current = pending.removeFirst()
+                visited += 1
+                let role = Self.attribute(current, kAXRoleAttribute) as? String
+                if role == kAXTextAreaRole {
+                    candidates.append(current)
+                    continue
+                }
+                if role == kAXButtonRole || role == kAXImageRole || role == kAXStaticTextRole { continue }
+                if let children = Self.attribute(current, kAXChildrenAttribute) as? [AXUIElement] {
+                    pending.append(contentsOf: children.prefix(max(0, 300 - visited - pending.count)))
+                }
+            }
+            // A partial traversal cannot establish that the composer is unique.
+            if pending.isEmpty, candidates.count == 1 { found = candidates[0] }
         }
         // Keep the captured editor and window together; an AX document is never a paste target.
         editor = found
@@ -902,6 +1267,37 @@ struct PasteDestination {
 
 }
 
+final class FeishuShortcutServer {
+    private var listener: NWListener?
+    private let queue = DispatchQueue(label: "stickerbox.feishu-shortcut")
+
+    init?(open: @escaping () -> Void) {
+        guard let resource = Bundle.main.url(forResource: "feishu-shortcut-key", withExtension: "txt"),
+              let key = try? String(contentsOf: resource, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+              key.count == 64, let port = NWEndpoint.Port(rawValue: 47231) else { return }
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port)
+        guard let listener = try? NWListener(using: parameters) else { return nil }
+        self.listener = listener
+        let queue = self.queue
+        listener.newConnectionHandler = { connection in
+            connection.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 2) { connection.cancel() }
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
+                let header = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                let authorized = header.hasPrefix("POST /open/\(key) HTTP/1.1\r\n")
+                if authorized { DispatchQueue.main.async(execute: open) }
+                let status = authorized ? "204 No Content" : "404 Not Found"
+                let response = Data("HTTP/1.1 \(status)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+            }
+        }
+        listener.start(queue: queue)
+    }
+
+    deinit { listener?.cancel() }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover?
@@ -909,8 +1305,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     private var previewWindow: NSWindow?
     private var selectionWindow: NSPanel?
     private var selectionController: PanelController?
-    private var outsideClickMonitor: Any?
     private let feishuMenu = FeishuContextMenu()
+    private var feishuShortcutServer: FeishuShortcutServer?
     private var autoSendEnabled: Bool { UserDefaults.standard.bool(forKey: "autoSendSelectedSticker") }
     func applicationDidFinishLaunching(_ notification: Notification) {
         UserDefaults.standard.register(defaults: ["autoSendSelectedSticker": true])
@@ -920,6 +1316,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             self.showSelection(text, at: point, source: self.feishuMenu.sourceApplication, captured: destination)
         }
         feishuMenu.start()
+        feishuShortcutServer = FeishuShortcutServer { [weak self] in
+            guard let self = self, let feishu = NSWorkspace.shared.runningApplications.first(where: {
+                ["com.electron.lark", "com.electron.feishu"].contains($0.bundleIdentifier ?? "")
+            }) else { return }
+            self.openFeishuShortcut(feishu, attempts: 3)
+        }
         if CommandLine.arguments.contains("--enable-feishu") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.feishuMenu.requestPermission() }
         }
@@ -951,6 +1353,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
                 controller.loadQuery("娃哈哈")
             }
         } else if CommandLine.arguments.contains("--show") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { self.show() } }
+    }
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard urls.contains(where: { $0.scheme == "stickerbox" && $0.host == "feishu" && $0.path == "/search" }) else { return }
+        let apps = NSWorkspace.shared.runningApplications
+        guard let feishu = apps.first(where: { ["com.electron.lark", "com.electron.feishu"].contains($0.bundleIdentifier ?? "") }) else { return }
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if front == ProcessInfo.processInfo.processIdentifier {
+            feishu.activate(options: [.activateIgnoringOtherApps])
+        }
+        openFeishuShortcut(feishu, attempts: 6)
+    }
+    private func openFeishuShortcut(_ feishu: NSRunningApplication, attempts: Int) {
+        guard !feishu.isTerminated else { return }
+        let root = AXUIElementCreateApplication(feishu.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.12)
+        var composer = PasteDestination.focusedEditor(root, expected: nil).flatMap {
+            PasteDestination.isComposer($0) ? $0 : nil
+        }
+        let window = PasteDestination.element(root, kAXFocusedWindowAttribute)
+            ?? PasteDestination.element(root, kAXMainWindowAttribute)
+        let windowFrame = window.flatMap { PasteDestination.frame(of: $0) } ?? visibleFeishuFrame(feishu)
+        if composer == nil, let window = window, let frame = windowFrame {
+            composer = PasteDestination.chatComposer(in: window, windowFrame: frame)
+        }
+        if composer == nil, attempts > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) { [weak self] in
+                self?.openFeishuShortcut(feishu, attempts: attempts - 1)
+            }
+            return
+        }
+        let candidate = composer.flatMap { PasteDestination(feishu, composer: $0) } ?? PasteDestination(feishu)
+        let destination = candidate.flatMap { target in
+            target.editor.map { PasteDestination.isComposer($0) } == true ? target : nil
+        }
+        let text = (composer.flatMap { PasteDestination.attribute($0, kAXSelectedTextAttribute) as? String } ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let point = feishuToolbarAnchor(composer: composer, windowFrame: windowFrame) else { return }
+        showSelection(text.count <= 100 ? text : "", at: point, source: nil, captured: destination, aboveToolbar: true)
+    }
+    private func visibleFeishuFrame(_ app: NSRunningApplication) -> CGRect? {
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        return windows.compactMap { window -> CGRect? in
+            guard window[kCGWindowOwnerPID as String] as? Int32 == app.processIdentifier,
+                  window[kCGWindowLayer as String] as? Int == 0,
+                  let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  frame.width >= 350, frame.height >= 300 else { return nil }
+            return frame
+        }.max { $0.width * $0.height < $1.width * $1.height }
+    }
+    private func feishuToolbarAnchor(composer: AXUIElement?, windowFrame: CGRect?) -> NSPoint? {
+        guard let primaryScreen = NSScreen.screens.first else { return nil }
+        if let composer = composer, let editorFrame = PasteDestination.frame(of: composer) {
+            var branch = composer
+            for _ in 0..<5 {
+                guard let parent = PasteDestination.element(branch, kAXParentAttribute) else { break }
+                let children = PasteDestination.attribute(parent, kAXChildrenAttribute) as? [AXUIElement] ?? []
+                var pending = Array(children.suffix(30).filter { !CFEqual($0, branch) })
+                var visited = 0
+                while let node = pending.popLast(), visited < 45 {
+                    visited += 1
+                    if PasteDestination.attribute(node, kAXRoleAttribute) as? String == kAXButtonRole,
+                       PasteDestination.attribute(node, kAXDescriptionAttribute) as? String == "打开表情匣",
+                       let frame = PasteDestination.frame(of: node),
+                       abs(frame.midY - editorFrame.maxY) < 72 {
+                        return NSPoint(x: frame.midX, y: primaryScreen.frame.maxY - frame.midY)
+                    }
+                    let descendants = PasteDestination.attribute(node, kAXChildrenAttribute) as? [AXUIElement] ?? []
+                    pending.append(contentsOf: descendants.suffix(max(0, 45 - pending.count)))
+                }
+                branch = parent
+            }
+            let y = windowFrame.map { min(editorFrame.maxY + 12, $0.maxY - 15) } ?? editorFrame.maxY
+            let x = windowFrame.map { min(editorFrame.maxX + 36, $0.maxX - 180) } ?? editorFrame.maxX
+            return NSPoint(x: x, y: primaryScreen.frame.maxY - y)
+        }
+        guard let frame = windowFrame else { return nil }
+        return NSPoint(x: frame.maxX - 240, y: primaryScreen.frame.maxY - frame.maxY + 48)
     }
     @objc private func toggle() {
         if NSApp.currentEvent?.type == .rightMouseUp {
@@ -1010,7 +1490,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         // Render.copy has already written the original image, PNG and file URL.
         // Returning to the chat never clears or restores that clipboard.
         closeSelection(); popover?.performClose(nil)
-        NSApp.hide(nil)
         pasteStatus("表情已复制，可手动粘贴")
         guard mayReturn else { pasteStatus("表情已复制，前台应用已改变，未自动粘贴"); return }
         guard AXIsProcessTrusted() else { pasteStatus("表情已复制，辅助功能权限未生效，未自动粘贴"); return }
@@ -1028,19 +1507,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.1)
         let active = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
-        var didRestore = restored
-        if active && !restored {
-            if let window = destination.window { AXUIElementPerformAction(window, kAXRaiseAction as CFString) }
-            if let editor = destination.editor {
-                AXUIElementSetAttributeValue(root, kAXFocusedUIElementAttribute as CFString, editor)
-                AXUIElementSetAttributeValue(editor, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-            }
-            didRestore = true
-        }
-        let focused = active ? PasteDestination.focusedEditor(root, expected: destination.editor) : nil
-        if active, let expected = destination.editor, focused.map({ !CFEqual($0, expected) }) ?? true { didRestore = false }
-        let currentWindow = active ? PasteDestination.element(root, kAXFocusedWindowAttribute) : nil
+        let currentWindow = active
+            ? (PasteDestination.element(root, kAXFocusedWindowAttribute) ?? PasteDestination.element(root, kAXMainWindowAttribute))
+            : nil
         let sameWindow = destination.window.map { expected in currentWindow.map { CFEqual(expected, $0) } ?? false } ?? true
+        var focused = active ? PasteDestination.focusedEditor(root, expected: destination.editor) : nil
+        if active && sameWindow && !restored, let editor = destination.editor,
+           focused.map({ CFEqual($0, editor) }) != true {
+            AXUIElementSetAttributeValue(root, kAXFocusedUIElementAttribute as CFString, editor)
+            AXUIElementSetAttributeValue(editor, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            focused = PasteDestination.focusedEditor(root, expected: editor)
+        }
+        let didRestore = active && sameWindow && destination.editor.map { editor in
+            focused.map { CFEqual($0, editor) } == true
+        } == true
         let ready = focused.map { current in
             PasteDestination.isEditor(current) && (destination.editor.map { CFEqual($0, current) } ?? true)
         } ?? false
@@ -1123,18 +1603,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         selectionController?.closed()
         selectionWindow?.contentViewController = nil
         selectionController = nil; selectionWindow = nil
-        if let monitor = outsideClickMonitor { NSEvent.removeMonitor(monitor); outsideClickMonitor = nil }
     }
     func windowDidResignKey(_ notification: Notification) {
-        if let window = notification.object as? NSWindow, window === selectionWindow { closeSelection() }
+        guard let window = notification.object as? NSWindow, window === selectionWindow else { return }
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self = self, let window = window, window === self.selectionWindow, !window.isKeyWindow,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+            self.closeSelection()
+        }
     }
-    private func showSelection(_ text: String, at point: NSPoint, source: NSRunningApplication?, captured: PasteDestination? = nil) {
+    private func showSelection(_ text: String, at point: NSPoint, source: NSRunningApplication?,
+                               captured: PasteDestination? = nil, aboveToolbar: Bool = false) {
         let destination = captured ?? PasteDestination(source)
         popover?.performClose(nil)
+        if let controller = selectionController, controller.compactLayout != aboveToolbar { closeSelection() }
         if selectionWindow == nil {
             let controller = PanelController()
-            controller.didCopy = { [weak self] version in self?.finishCopy(to: destination, clipboardVersion: version) }
-            let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 624, height: 560),
+            controller.compactLayout = aboveToolbar
+            let size = aboveToolbar ? PanelController.toolbarSize : PanelController.standardSize
+            let window = NSPanel(contentRect: NSRect(origin: .zero, size: size),
                                  styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
             window.title = "表情匣"; window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true; window.isMovableByWindowBackground = true
@@ -1147,15 +1634,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         let screen = NSScreen.screens.first { NSMouseInRect(point, $0.frame, false) } ?? NSScreen.main
         let bounds = (screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)).insetBy(dx: 8, dy: 8)
         let size = window.frame.size
-        let x = min(max(point.x + 8, bounds.minX), max(bounds.minX, bounds.maxX - size.width))
-        let y = min(max(point.y - size.height - 8, bounds.minY), max(bounds.minY, bounds.maxY - size.height))
+        let preferredX = aboveToolbar ? point.x - size.width / 2 - 32 : point.x + 8
+        let belowY = point.y - size.height - 8
+        let aboveY = point.y + 27
+        let preferredY = aboveToolbar && (aboveY + size.height <= bounds.maxY || belowY < bounds.minY) ? aboveY : belowY
+        let x = min(max(preferredX, bounds.minX), max(bounds.minX, bounds.maxX - size.width))
+        let y = min(max(preferredY, bounds.minY), max(bounds.minY, bounds.maxY - size.height))
         window.setFrameOrigin(NSPoint(x: x, y: y))
+        if aboveToolbar {
+            let layout = "anchor=\(Int(point.x)),\(Int(point.y)) frame=\(Int(x)),\(Int(y)),\(Int(size.width)),\(Int(size.height))"
+            try? layout.write(to: Render.cache.appendingPathComponent("last-toolbar-layout.txt"), atomically: true, encoding: .utf8)
+        }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         selectionController?.loadQuery(text); selectionController?.focusSearch()
-        if outsideClickMonitor == nil {
-            outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in self?.closeSelection() }
-        }
     }
     private func show() {
         let source = NSWorkspace.shared.frontmostApplication
@@ -1182,7 +1674,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         popover?.contentViewController = nil
         panel = nil; popover = nil
     }
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { show(); return true }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if selectionWindow?.isVisible != true { show() }
+        return true
+    }
     @objc private func quit() { NSApp.terminate(nil) }
 }
 
@@ -1200,6 +1695,16 @@ func selfTest() -> Int32 {
         print("COPY_OK animated=\(animated) types=\(NSPasteboard.general.types?.map { $0.rawValue } ?? [])")
         return 0
     } catch { fputs("\(error)\n", stderr); return 1 }
+}
+
+if let index = CommandLine.arguments.firstIndex(of: "--test-hover-gif"), CommandLine.arguments.count > index + 1 {
+    let file = URL(fileURLWithPath: CommandLine.arguments[index + 1])
+    guard let data = try? Data(contentsOf: file),
+          let image = Render.animatedPreview(data),
+          let frames = image.representations.first as? NSBitmapImageRep,
+          let count = frames.value(forProperty: .frameCount) as? Int, count > 1 else { exit(1) }
+    print("HOVER_GIF_OK frames=\(count)")
+    exit(0)
 }
 
 if CommandLine.arguments.contains("--test-auto-send-guard") {
