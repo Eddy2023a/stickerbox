@@ -1220,7 +1220,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         pasteGeneration += 1
         let ticket = pasteGeneration
         let front = NSWorkspace.shared.frontmostApplication
-        let mayReturn = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier || front?.processIdentifier == destination?.application.processIdentifier
+        let selectionIsKey = selectionWindow?.isVisible == true && selectionWindow?.isKeyWindow == true
+        let mayReturn = selectionIsKey
+            || front?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+            || front?.processIdentifier == destination?.application.processIdentifier
         // Render.copy has already written the original image, PNG and file URL.
         // Returning to the chat never clears or restores that clipboard.
         closeSelection(); popover?.performClose(nil)
