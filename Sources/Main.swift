@@ -833,7 +833,8 @@ struct ComposerState: Equatable {
     static func imagePath(_ reference: String) -> String? {
         if let url = URL(string: reference), url.isFileURL { return url.standardizedFileURL.path }
         guard let components = URLComponents(string: reference),
-              let path = components.queryItems?.first(where: { $0.name == "path" })?.value else { return nil }
+              let encoded = components.percentEncodedQueryItems?.first(where: { $0.name == "path" })?.value,
+              let path = encoded.replacingOccurrences(of: "+", with: " ").removingPercentEncoding else { return nil }
         return URL(fileURLWithPath: path).standardizedFileURL.path
     }
     func containsImage(at file: URL) -> Bool {
@@ -942,6 +943,9 @@ struct PasteDestination {
               dimensions.width > 0, dimensions.height > 0 else { return nil }
         return CGRect(origin: origin, size: dimensions)
     }
+    static func currentWindow(_ root: AXUIElement) -> AXUIElement? {
+        element(root, kAXFocusedWindowAttribute) ?? element(root, kAXMainWindowAttribute)
+    }
     static func focusedEditor(_ root: AXUIElement, expected: AXUIElement?) -> AXUIElement? {
         if let focused = element(root, kAXFocusedUIElementAttribute), isEditor(focused) { return focused }
         if let expected = expected, attribute(expected, kAXFocusedAttribute) as? Bool == true { return expected }
@@ -959,7 +963,7 @@ struct PasteDestination {
         // Electron can expose the document as focused while its composer is a
         // descendant of the window. Resolve only an unambiguous text area in
         // that window; toolbar search fields must never become paste targets.
-        if found == nil, let focusedWindow = Self.element(root, kAXFocusedWindowAttribute) {
+        if found == nil, let focusedWindow = Self.currentWindow(root) {
             let deadline = CFAbsoluteTimeGetCurrent() + 0.6
             var pending = [focusedWindow], visited = 0
             var candidates: [AXUIElement] = []
@@ -992,7 +996,7 @@ struct PasteDestination {
             if Self.attribute(node, kAXRoleAttribute) as? String == kAXWindowRole { foundWindow = node; break }
             enclosing = Self.element(node, kAXParentAttribute)
         }
-        window = foundWindow ?? Self.element(root, kAXFocusedWindowAttribute)
+        window = foundWindow ?? Self.currentWindow(root)
     }
 
 }
@@ -1096,8 +1100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         var composer = PasteDestination.focusedEditor(root, expected: nil).flatMap {
             PasteDestination.isComposer($0) ? $0 : nil
         }
-        let window = PasteDestination.element(root, kAXFocusedWindowAttribute)
-            ?? PasteDestination.element(root, kAXMainWindowAttribute)
+        let window = PasteDestination.currentWindow(root)
         let windowFrame = window.flatMap { PasteDestination.frame(of: $0) } ?? visibleFeishuFrame(feishu)
         if composer == nil, let window = window, let frame = windowFrame {
             composer = PasteDestination.chatComposer(in: window, windowFrame: frame)
@@ -1244,9 +1247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.1)
         let active = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
-        let currentWindow = active
-            ? (PasteDestination.element(root, kAXFocusedWindowAttribute) ?? PasteDestination.element(root, kAXMainWindowAttribute))
-            : nil
+        let currentWindow = active ? PasteDestination.currentWindow(root) : nil
         let sameWindow = destination.window.map { expected in currentWindow.map { CFEqual(expected, $0) } ?? false } ?? true
         var focused = active ? PasteDestination.focusedEditor(root, expected: destination.editor) : nil
         if active && sameWindow && !restored, let editor = destination.editor,
@@ -1278,8 +1279,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             }
             pasteStatus("表情已复制，已向飞书输入框执行粘贴")
             if autoSendEnabled, let editor = focused {
+                guard let window = destination.window ?? currentWindow else {
+                    pasteStatus("表情已粘贴，未确认原聊天窗口，请手动发送")
+                    return
+                }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                    self?.confirmImageAndSend(destination, editor: editor, clipboardVersion: clipboardVersion,
+                    self?.confirmImageAndSend(app, window: window, editor: editor, clipboardVersion: clipboardVersion,
                                               ticket: ticket, attempts: 24, previous: nil, stable: 0)
                 }
             }
@@ -1291,46 +1296,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
                                   attempts: attempts - 1, restored: didRestore, stable: nextStable)
         }
     }
-    private func confirmImageAndSend(_ destination: PasteDestination, editor: AXUIElement, clipboardVersion: Int,
-                                     ticket: Int, attempts: Int, previous: ComposerState?, stable: Int) {
+    private func confirmImageAndSend(_ app: NSRunningApplication, window: AXUIElement, editor: AXUIElement,
+                                     clipboardVersion: Int, ticket: Int, attempts: Int,
+                                     previous: ComposerState?, stable: Int) {
         guard autoSendEnabled, ticket == pasteGeneration, NSPasteboard.general.changeCount == clipboardVersion,
-              !destination.application.isTerminated else { return }
-        let root = AXUIElementCreateApplication(destination.application.processIdentifier)
-        AXUIElementSetMessagingTimeout(root, 0.1)
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == destination.application.processIdentifier,
-              let focused = PasteDestination.focusedEditor(root, expected: editor), CFEqual(focused, editor),
-              let expectedWindow = destination.window,
-              let currentWindow = PasteDestination.element(root, kAXFocusedWindowAttribute), CFEqual(expectedWindow, currentWindow) else {
-            pasteStatus("表情已复制，聊天焦点已改变，请手动发送"); return
+              !app.isTerminated else { return }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else {
+            pasteStatus("表情已粘贴，已切换到其他应用，请手动发送"); return
         }
-        let state = ComposerState.read(editor)
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.1)
+        let currentWindow = PasteDestination.currentWindow(root)
+        let focused = PasteDestination.focusedEditor(root, expected: editor)
+        if let currentWindow = currentWindow, !CFEqual(window, currentWindow) {
+            pasteStatus("表情已粘贴，聊天窗口已改变，请手动发送"); return
+        }
+        if let focused = focused, !CFEqual(focused, editor) {
+            pasteStatus("表情已粘贴，输入框焦点已改变，请手动发送"); return
+        }
+        // Chromium may briefly withhold the focused editor while adding the attachment.
+        let state = currentWindow != nil && focused != nil ? ComposerState.read(editor) : nil
         let copiedFile = NSPasteboard.general.string(forType: .fileURL).flatMap { URL(string: $0) }
-        let matchesCopiedImage = copiedFile.map { state.containsImage(at: $0) } ?? false
+        let matchesCopiedImage = copiedFile.flatMap { file in state?.containsImage(at: file) } == true
         let nextStable = matchesCopiedImage && state == previous ? stable + 1 : 0
         if nextStable >= 2 {
-            // Explicit user-selected shortcut: trigger exactly once after the image-only check.
             guard ComposerState.read(editor) == state, ticket == pasteGeneration,
                   NSPasteboard.general.changeCount == clipboardVersion, autoSendEnabled,
-                  NSWorkspace.shared.frontmostApplication?.processIdentifier == destination.application.processIdentifier else { return }
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+                  let currentWindow = PasteDestination.currentWindow(root), CFEqual(window, currentWindow),
+                  let focused = PasteDestination.focusedEditor(root, expected: editor), CFEqual(focused, editor) else {
+                pasteStatus("表情已粘贴，发送前检查未通过，请手动发送")
+                return
+            }
             pasteGeneration += 1
+            if CommandLine.arguments.contains("--verify-auto-send") {
+                pasteStatus("表情已粘贴，自动发送检查通过（验证模式，未按 Enter）")
+                return
+            }
             for down in [true, false] {
                 let event = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: down)
                 event?.flags = []
-                event?.postToPid(destination.application.processIdentifier)
+                event?.postToPid(app.processIdentifier)
             }
-            pasteStatus("表情已复制，已执行一次 Enter 发送")
+            pasteStatus("表情已粘贴，已执行一次 Enter 发送")
             return
         }
-
-        if state.images > 1 || (!state.text.isEmpty && state.images > 0) {
-            pasteStatus("表情已复制，输入框有其他内容，请手动发送"); return
+        if let state = state, state.images > 1 || (!state.text.isEmpty && state.images > 0) {
+            pasteStatus("表情已粘贴，输入框有其他内容，请手动发送"); return
         }
         guard attempts > 0 else {
-            let diagnostic = "表情已复制，未确认本次图片，请手动发送（文字\(state.text.count)字，图片\(state.images)，可读取\(state.complete)）"
-            pasteStatus(diagnostic); return
+            if let state = state {
+                pasteStatus("表情已粘贴，未确认本次图片，请手动发送（文字\(state.text.count)字，图片\(state.images)，可读取\(state.complete)）")
+            } else {
+                pasteStatus("表情已粘贴，未能重新确认原输入框，请手动发送")
+            }
+            return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            self?.confirmImageAndSend(destination, editor: editor, clipboardVersion: clipboardVersion,
+            self?.confirmImageAndSend(app, window: window, editor: editor, clipboardVersion: clipboardVersion,
                                       ticket: ticket, attempts: attempts - 1, previous: state, stable: nextStable)
         }
     }
@@ -1457,9 +1480,10 @@ if CommandLine.arguments.contains("--test-auto-send-guard") {
     let attachment = ComposerState(text: "", selectedText: "", images: 1, complete: true, imageReferences: [reference])
     let pathChecks = [attachment.containsImage(at: URL(fileURLWithPath: "/tmp/sticker.gif")),
                       !attachment.containsImage(at: URL(fileURLWithPath: "/tmp/other.gif")),
-                      ComposerState.imagePath("/image?resource_type=image&key=remote") == nil]
+                      ComposerState.imagePath("/image?resource_type=image&key=remote") == nil,
+                      ComposerState.imagePath("/image?path=%2Ftmp%2FApplication+Support%2Fa%2Bb.gif") == "/tmp/Application Support/a+b.gif"]
     guard pathChecks.allSatisfy({ $0 }) else { print("IMAGE_IDENTITY_FAILED"); exit(1) }
-    print("IMAGE_IDENTITY 3/3")
+    print("IMAGE_IDENTITY \(pathChecks.count)/\(pathChecks.count)")
     print("AUTO_SEND_GUARD \(checks.filter { $0 }.count)/\(checks.count)")
     exit(checks.allSatisfy { $0 } ? 0 : 1)
 }
