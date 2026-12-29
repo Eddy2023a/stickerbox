@@ -68,6 +68,35 @@ const stickerBoxToolbarStyle = `
 }
 `;
 
+function focusStickerBoxComposer(button) {
+    const editable = 'textarea:not([readonly]), [contenteditable="true"], [contenteditable="plaintext-only"]';
+    const buttonBounds = button.getBoundingClientRect();
+    const document = button.ownerDocument;
+
+    for (let area = button.parentElement; area && area !== document.body; area = area.parentElement) {
+        const candidates = Array.from(area.querySelectorAll(editable)).filter(element => {
+            if (element.closest('[aria-hidden="true"], [inert]')) return false;
+            const bounds = element.getBoundingClientRect();
+            return bounds.width >= 150 && bounds.height > 0
+                && bounds.bottom >= buttonBounds.top - 100
+                && bounds.top <= buttonBounds.bottom + 12
+                && bounds.right >= buttonBounds.left - 300
+                && bounds.left <= buttonBounds.right;
+        });
+        if (candidates.length === 0) continue;
+
+        const active = document.activeElement;
+        if (candidates.some(element => element === active || element.contains(active))) return;
+
+        // Nested editable nodes may belong to one composer. Never choose between separate editors.
+        const editors = candidates.filter(element =>
+            !candidates.some(other => other !== element && other.contains(element))
+        );
+        if (editors.length === 1) editors[0].focus({preventScroll: true});
+        return;
+    }
+}
+
 function StickerBoxFormatToolbar({showNativeFormat, ...props}) {
     const React = a(135896);
     return React.createElement(
@@ -77,11 +106,15 @@ function StickerBoxFormatToolbar({showNativeFormat, ...props}) {
         React.createElement("button", {
             className: "local-stickerbox-shortcut",
             type: "button",
-            onClick: () => {
-                fetch("http://127.0.0.1:47231/open/__STICKERBOX_SHORTCUT_KEY__", {
-                    method: "POST", mode: "no-cors", credentials: "omit"
-                }).catch(() => {
-                    window.alert("表情匣未响应，请先从菜单栏打开表情匣。");
+            onClick: event => {
+                focusStickerBoxComposer(event.currentTarget);
+                // Let Feishu expose the focused editor to macOS before opening the panel.
+                requestAnimationFrame(() => {
+                    fetch("http://127.0.0.1:47231/open/__STICKERBOX_SHORTCUT_KEY__", {
+                        method: "POST", mode: "no-cors", credentials: "omit"
+                    }).catch(() => {
+                        window.alert("表情匣未响应，请先从菜单栏打开表情匣。");
+                    });
                 });
             },
             title: "表情匣",
